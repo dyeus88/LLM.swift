@@ -89,6 +89,9 @@ public actor LLMCore {
     
     private var shouldContinuePredicting = false
     private var currentTokenCount: Int32 = 0
+    /// De laatste prompt die vanaf het begin in het geheugen van het model staat. Begint de volgende hetzelfde
+    /// (zelfde gesprek, andere vraag), dan leest het model alleen het nieuwe stuk.
+    private var cachedPrompt: [Token] = []
     private var debugLastGeneratedTokens: [Token] = []
     
     private var sampler: UnsafeMutablePointer<llama_sampler>?
@@ -253,15 +256,31 @@ public actor LLMCore {
         guard maxTokenCount > initialCount + Int(currentTokenCount) else { return false }
         stopSignal.set(false)   // nieuwe generatie: een eerder stopverzoek geldt niet meer
         
+        let fresh = currentTokenCount == 0, kept = fresh ? keepSharedPrefix(with: tokens) : 0
+        currentTokenCount += Int32(kept)
         clearBatch()
-        for (i, token) in tokens.enumerated() {
-            addToBatch(token: token, pos: currentTokenCount + Int32(i), isLogit: i == initialCount - 1)
+        for i in kept..<initialCount {
+            addToBatch(token: tokens[i], pos: currentTokenCount + Int32(i - kept), isLogit: i == initialCount - 1)
         }
+        cachedPrompt = []   // halverwege gestopt: niet te vertrouwen
         guard llama_decode(context, batch) == 0 else { return false }
+        if fresh { cachedPrompt = tokens }
         
-        currentTokenCount += Int32(initialCount)
+        currentTokenCount += Int32(initialCount - kept)
         shouldContinuePredicting = true
         return true
+    }
+    
+    /// Houdt het gedeelde begin met de vorige prompt en wist de rest; geeft terug hoeveel tokens blijven staan.
+    /// Een (deels) lineair geheugen zoals dat van Qwen3.5 kan niet half gewist worden: daar altijd alles leeg.
+    private func keepSharedPrefix(with tokens: [Token]) -> Int {
+        let memory = llama_get_memory(context)
+        // Minstens één token opnieuw: zonder decode zijn er geen kansen voor het eerste woord.
+        let shared = min(zip(cachedPrompt, tokens).prefix { $0 == $1 }.count, tokens.count - 1)
+        if shared > 0, !llama_model_is_hybrid(model), !llama_model_is_recurrent(model),
+           llama_memory_seq_pos_min(memory, 0) == 0, llama_memory_seq_rm(memory, 0, Int32(shared), -1) { return shared }
+        llama_memory_clear(memory, true)
+        return 0
     }
     
     private func clearBatch() {
@@ -350,10 +369,7 @@ public actor LLMCore {
         currentTokenCount = 0
         tokenBuffer.removeAll()
         shouldContinuePredicting = false
-        // Fieldnoter (22-10): alles leegmaken in plaats van seq_rm. Bij een hybride geheugen (Qwen3.5:
-        // deels lineaire lagen) laat seq_rm de lineaire toestand staan; de volgende decode brak dan
-        // af in llama_memory_recurrent::find_slot (SIGABRT op de iPhone, tweede deel).
-        llama_memory_clear(llama_get_memory(context), true)
+        // Het geheugen zelf wist `keepSharedPrefix` bij de volgende prompt, zodat een gedeeld begin blijft staan.
     }
     
     func generateResponseStream(from input: String, thinking: ThinkingMode = .none) -> AsyncStream<String> {
@@ -491,6 +507,7 @@ public actor LLMCore {
         }
         
         llama_memory_clear(llama_get_memory(context), false)
+        cachedPrompt = []
         
         let cleanTokens = prepareTokensForEmbeddings(from: input)
         try processBatchForEmbeddings(cleanTokens)
